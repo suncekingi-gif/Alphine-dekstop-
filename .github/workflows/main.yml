@@ -16,7 +16,7 @@ jobs:
           rm -rf rootfs_work out /tmp/riva_build
           mkdir -p rootfs_work out /tmp/riva_build
 
-          # 1. Gunakan base rootfs dari repo jika ada, atau unduh Alpine minirootfs aarch64 sebagai dasar
+          # 1. Gunakan base rootfs dari repo jika ada, atau ambil minirootfs aarch64 dari index Alpine
           BASE_ARCHIVE="$(find . -maxdepth 4 -type f \( -name "*rootfs*.tar.*" -o -name "*riva*.tar.*" -o -name "*alpine*.tar.*" \) ! -path "./.git/*" ! -path "./rootfs_work/*" ! -path "./out/*" | head -n 1 || true)"
           if [ -n "$BASE_ARCHIVE" ]; then
             echo "Using repo base archive: $BASE_ARCHIVE"
@@ -25,13 +25,27 @@ jobs:
             echo "Using repo rootfs directory"
             cp -rf rootfs/* rootfs_work/
           else
-            echo "No base rootfs in repo; downloading latest Alpine minirootfs aarch64..."
-            ALPINE_REL="$(curl -fsSL https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/aarch64/latest-releases.json \
-              | grep -oE 'alpine-minirootfs-[0-9]+\.[0-9]+\.[0-9]+-aarch64\.tar\.gz' | head -n 1 || true)"
+            echo "No base rootfs in repo; resolving latest Alpine minirootfs aarch64 from index..."
+            ALPINE_BASE_URL="https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/aarch64"
+            ALPINE_REL="$(curl -fsSL "${ALPINE_BASE_URL}/" \
+              | grep -oE 'alpine-minirootfs-[0-9]+\.[0-9]+\.[0-9]+-aarch64\.tar\.gz' \
+              | sort -V | tail -n 1 || true)"
+
             if [ -z "$ALPINE_REL" ]; then
-              ALPINE_REL="alpine-minirootfs-3.20.3-aarch64.tar.gz"
+              for ver_dir in v3.21 v3.20; do
+                ALT_URL="https://dl-cdn.alpinelinux.org/alpine/${ver_dir}/releases/aarch64"
+                ALPINE_REL="$(curl -fsSL "${ALT_URL}/" \
+                  | grep -oE 'alpine-minirootfs-[0-9]+\.[0-9]+\.[0-9]+-aarch64\.tar\.gz' \
+                  | sort -V | tail -n 1 || true)"
+                if [ -n "$ALPINE_REL" ]; then
+                  ALPINE_BASE_URL="$ALT_URL"
+                  break
+                fi
+              done
             fi
-            ALPINE_URL="https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/aarch64/${ALPINE_REL}"
+
+            [ -n "$ALPINE_REL" ] || { echo "Failed to resolve Alpine minirootfs filename"; exit 1; }
+            ALPINE_URL="${ALPINE_BASE_URL}/${ALPINE_REL}"
             echo "Downloading: $ALPINE_URL"
             curl -fsSL "$ALPINE_URL" -o /tmp/riva_build/minirootfs.tar.gz
             tar -xzf /tmp/riva_build/minirootfs.tar.gz -C rootfs_work
@@ -63,7 +77,6 @@ jobs:
             mount -t proc proc rootfs_work/proc
             mount -t sysfs sysfs rootfs_work/sys
 
-            # Aktifkan community repo di Alpine agar firefox / thunar / foot lebih mudah ditemukan
             if [ -f rootfs_work/etc/apk/repositories ]; then
               sed -i 's/^#\(.*\/community\)/\1/' rootfs_work/etc/apk/repositories || true
             fi
@@ -97,4 +110,138 @@ jobs:
           done
           exec /bin/sh -l
           EOF
-          chmod 755 root
+          chmod 755 rootfs_work/usr/local/bin/terminal
+
+          # 4. Unduh & pasang LocalSend arm64 bila belum tersedia
+          if ! find rootfs_work/usr/bin rootfs_work/usr/local/bin rootfs_work/opt -iname "*localsend*" 2>/dev/null | grep -q .; then
+            LS_URL="$(curl -fsSL https://api.github.com/repos/localsend/localsend/releases/latest \
+              | grep -oE 'https://[^"]+linux[^"]*arm[-_]?64[^"]*\.tar\.gz' | head -n 1 || true)"
+            [ -z "$LS_URL" ] && LS_URL="https://github.com/localsend/localsend/releases/download/v1.19.0/LocalSend-1.19.0-linux-arm-64.tar.gz"
+            mkdir -p /tmp/riva_build/ls rootfs_work/opt/localsend
+            if curl -fsSL "$LS_URL" -o /tmp/riva_build/ls/localsend.tar.gz; then
+              tar -xzf /tmp/riva_build/ls/localsend.tar.gz -C rootfs_work/opt/localsend --strip-components=1 2>/dev/null || \
+              tar -xzf /tmp/riva_build/ls/localsend.tar.gz -C rootfs_work/opt/localsend 2>/dev/null || true
+              LS_BIN="$(find rootfs_work/opt/localsend -type f \( -name "localsend_app" -o -name "localsend" \) | head -n 1 || true)"
+              if [ -n "$LS_BIN" ]; then
+                chmod +x "$LS_BIN"
+                ln -sf "/opt/localsend/${LS_BIN#rootfs_work/opt/localsend/}" rootfs_work/usr/local/bin/localsend
+              fi
+            fi
+          fi
+
+          # 5. Shortcut akses langsung bergaya Phosh (tanpa mengganti desktop ke Phosh)
+          cat << 'EOF' > rootfs_work/usr/local/bin/firefox
+          #!/bin/sh
+          for b in /usr/bin/firefox-esr /usr/bin/firefox /usr/bin/chromium /usr/bin/x-www-browser; do
+            [ -x "$b" ] && exec "$b" "$@"
+          done
+          echo "Firefox not found in rootfs"
+          EOF
+          chmod 755 rootfs_work/usr/local/bin/firefox
+
+          cat << 'EOF' > rootfs_work/usr/local/bin/files-app
+          #!/bin/sh
+          for fm in /usr/bin/thunar /usr/bin/pcmanfm; do
+            [ -x "$fm" ] && exec "$fm" "$@"
+          done
+          exec /usr/local/bin/terminal
+          EOF
+          chmod 755 rootfs_work/usr/local/bin/files-app
+
+          cat << 'EOF' > rootfs_work/usr/share/applications/01-terminal.desktop
+          [Desktop Entry]
+          Version=1.0
+          Type=Application
+          Name=Terminal
+          Exec=/usr/local/bin/terminal
+          Icon=utilities-terminal
+          Terminal=false
+          Categories=System;TerminalEmulator;
+          EOF
+
+          cat << 'EOF' > rootfs_work/usr/share/applications/02-firefox.desktop
+          [Desktop Entry]
+          Version=1.0
+          Type=Application
+          Name=Firefox
+          Exec=/usr/local/bin/firefox
+          Icon=firefox
+          Terminal=false
+          Categories=Network;WebBrowser;
+          EOF
+
+          cat << 'EOF' > rootfs_work/usr/share/applications/03-localsend.desktop
+          [Desktop Entry]
+          Version=1.0
+          Type=Application
+          Name=LocalSend
+          Exec=/usr/local/bin/localsend
+          Icon=localsend
+          Terminal=false
+          Categories=Network;FileTransfer;
+          EOF
+
+          cat << 'EOF' > rootfs_work/usr/share/applications/04-mpv.desktop
+          [Desktop Entry]
+          Version=1.0
+          Type=Application
+          Name=Media (mpv)
+          Exec=/usr/bin/mpv --player-operation-mode=pseudo-gui
+          Icon=mpv
+          Terminal=false
+          Categories=AudioVideo;Player;
+          EOF
+
+          cat << 'EOF' > rootfs_work/usr/share/applications/05-files.desktop
+          [Desktop Entry]
+          Version=1.0
+          Type=Application
+          Name=Files
+          Exec=/usr/local/bin/files-app
+          Icon=system-file-manager
+          Terminal=false
+          Categories=System;FileManager;
+          EOF
+
+          for d in rootfs_work/usr/share/applications/[0-9][0-9]-*.desktop; do
+            [ -f "$d" ] && cp -f "$d" rootfs_work/home/user/Desktop/ && cp -f "$d" rootfs_work/root/Desktop/
+          done
+
+          # 6. Salin modul & firmware Wi-Fi yang ada di repo
+          find . -maxdepth 6 \
+            \( -iname "*wlan*.ko" -o -iname "*wcnss*.ko" -o -iname "*pronto*.ko" -o -iname "*cfg80211*.ko" -o -iname "*mac80211*.ko" \) \
+            ! -path "./.git/*" ! -path "./rootfs_work/*" ! -path "./out/*" \
+            -exec cp -f {} rootfs_work/lib/modules/ \; 2>/dev/null || true
+
+          for fw_dir in firmware lib/firmware; do
+            if [ -d "$fw_dir" ]; then
+              cp -rf "$fw_dir"/* rootfs_work/lib/firmware/ 2>/dev/null || true
+            fi
+          done
+
+          # 7. Konfigurasi Wi-Fi "AK" (12378900), DNS, dan skrip auto-start riva-auto.sh
+          cat << 'EOF' > rootfs_work/etc/wpa_supplicant/ak.conf
+          ctrl_interface=/run/wpa_supplicant
+          update_config=1
+
+          network={
+              ssid="AK"
+              psk="12378900"
+              key_mgmt=WPA-PSK
+          }
+          EOF
+
+          cat << 'EOF' > rootfs_work/etc/resolv.conf
+          nameserver 1.1.1.1
+          nameserver 8.8.8.8
+          EOF
+
+          cat << 'EOF' > rootfs_work/usr/local/bin/riva-auto.sh
+          #!/bin/sh
+          {
+            echo "=== RIVA AUTO ==="
+            date
+            KVER="$(uname -r)"
+            for mod_dir in "/lib/modules/$KVER" "/lib/modules"; do
+              if [ -d "$mod_dir" ]; then
+                for ko in "$mod_dir"/cfg80211*.ko "$mod_dir"/mac802
